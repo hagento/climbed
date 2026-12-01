@@ -372,6 +372,9 @@ compCellHDDCDD <- function(temp, typeDD, tlim, factors) {
 
 #' Aggregate cellular HDD/CDD values to country-wide average (population-weighted)
 #'
+#' Regions with zero total population (e.g. uninhabited islands) are aggregated with
+#' the mask fractions as weights (area-weighted mean) to avoid undefined values.
+#'
 #' @param data \code{terra::SpatRaster} object containing HDD or CDD values.
 #' @param weight \code{terra::SpatRaster} object containing weights for aggregation (i.e. population).
 #' @param mask \code{terra::SpatRaster} object defining the regional aggregation boundaries.
@@ -416,6 +419,14 @@ aggCells <- function(data, weight, mask, noCC = FALSE) {
 
     # Calculate weighted sum
     weightedAgg <- regDataAgg / regWeightAgg
+
+    # Regions without population (e.g. uninhabited islands): use mask-weighted (area) mean instead
+    noPop <- which(!(regWeightAgg > 0))
+    if (length(noPop) > 0) {
+      areaWeight <- subset(mask, noPop) * !is.na(yearData)
+      weightedAgg[noPop] <- terra::global(yearData * areaWeight, "sum", na.rm = TRUE)$sum /
+        terra::global(areaWeight, "sum", na.rm = TRUE)$sum
+    }
 
     # Create result data frame
     aggData <- data.frame(
