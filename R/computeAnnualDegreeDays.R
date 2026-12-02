@@ -86,8 +86,9 @@ initCalculation <- function(fileMapping,
   # read country masks
   countries <- importData(subtype = "countrymasks-fractional_30arcmin.nc")
 
-  # read in population data
-  pop <- importData(pop)
+  # read in population data, fill years not covered (e.g. scenario years before 2022) with historical data
+  pop <- importData(pop) %>%
+    fillPopulation(years = seq(yStart, yEnd))
 
 
   baitPars <- NULL
@@ -138,6 +139,54 @@ initCalculation <- function(fileMapping,
   return(hddcdd)
 }
 
+
+
+
+#' Fill missing years of population data with historical population
+#'
+#' Adds layers of the historical population data (as defined in \code{populationMapping.csv})
+#' for all requested years that are missing in the given (scenario) population data.
+#' This is required if scenario climate data starts before the scenario population data
+#' (e.g. ISIMIP4b SSP population starting in 2022 vs. ISIMIP3b climate projections starting in 2015).
+#'
+#' @param pop \code{SpatRaster} population data with layers named by year.
+#' @param years \code{numeric} years that need to be covered by the population data.
+#'
+#' @returns \code{SpatRaster} population data with layers named by year, sorted by year.
+#'
+#' @author Hagen Tockhorn
+#'
+#' @importFrom terra subset
+#' @importFrom dplyr filter pull .data
+#' @importFrom utils read.csv2
+#' @importFrom piamutils getSystemFile
+
+fillPopulation <- function(pop, years) {
+  missingYears <- setdiff(as.character(years), names(pop))
+
+  if (length(missingYears) == 0) {
+    return(pop)
+  }
+
+  popHist <- read.csv2(getSystemFile("extdata", "mappings", "populationMapping.csv", package = "climbed")) %>%
+    filter(.data$scenario == "historical") %>%
+    pull("file") %>%
+    importData()
+
+  fillYears <- intersect(missingYears, names(popHist))
+
+  if (length(fillYears) == 0) {
+    return(pop)
+  }
+
+  message("Population data for ", paste(fillYears, collapse = ", "),
+          " taken from historical population data.")
+
+  pop <- c(subset(popHist, fillYears), pop)
+  pop <- subset(pop, order(as.numeric(names(pop))))
+
+  return(pop)
+}
 
 
 
@@ -323,6 +372,9 @@ compCellHDDCDD <- function(temp, typeDD, tlim, factors) {
 
 #' Aggregate cellular HDD/CDD values to country-wide average (population-weighted)
 #'
+#' Regions with zero total population (e.g. uninhabited islands) are aggregated with
+#' the mask fractions as weights (area-weighted mean) to avoid undefined values.
+#'
 #' @param data \code{terra::SpatRaster} object containing HDD or CDD values.
 #' @param weight \code{terra::SpatRaster} object containing weights for aggregation (i.e. population).
 #' @param mask \code{terra::SpatRaster} object defining the regional aggregation boundaries.
@@ -367,6 +419,14 @@ aggCells <- function(data, weight, mask, noCC = FALSE) {
 
     # Calculate weighted sum
     weightedAgg <- regDataAgg / regWeightAgg
+
+    # Regions without population (e.g. uninhabited islands): use mask-weighted (area) mean instead
+    noPop <- which(!(regWeightAgg > 0))
+    if (length(noPop) > 0) {
+      areaWeight <- subset(mask, noPop) * !is.na(yearData)
+      weightedAgg[noPop] <- terra::global(yearData * areaWeight, "sum", na.rm = TRUE)$sum /
+        terra::global(areaWeight, "sum", na.rm = TRUE)$sum
+    }
 
     # Create result data frame
     aggData <- data.frame(
