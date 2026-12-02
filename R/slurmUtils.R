@@ -249,65 +249,43 @@ createSlurm <- function(subtype,
 
 waitForSlurm <- function(jobIds, checkInterval = 60, maxWaitTime = 3600) {
   startTime <- Sys.time()
-  jobIds <- as.character(jobIds)
-  jobSet <- unique(jobIds)  # Remove duplicates
+  jobSet <- unique(as.character(jobIds))  # Remove duplicates
   message("Monitoring jobs: ", paste(jobSet, collapse = ", "))
+
+  failedStates <- c("FAILED", "CANCELLED", "TIMEOUT", "OUT_OF_MEMORY",
+                    "NODE_FAIL", "PREEMPTED", "DEADLINE", "BOOT_FAIL")
+
   while (difftime(Sys.time(), startTime, units = "secs") < maxWaitTime) {
-    # Try squeue first (for running/queued jobs)
-    squeueCmd <- sprintf("squeue -j %s -h -o '%%A|%%T'", paste(jobSet, collapse = ","))
-    squeueOut <- system(squeueCmd, intern = TRUE, ignore.stderr = TRUE)
-    if (length(squeueOut) > 0) {
-      Sys.sleep(checkInterval)
-      next
-    }
-    # Check if job exists in accounting
-    sacctCmd <- sprintf("sacct -j %s -X -n -o jobid,state", paste(jobSet, collapse = ","))
-    sacctOut <- system(sacctCmd, intern = TRUE, ignore.stderr = TRUE)
-    # If we got output from sacct
+    # query job states from accounting (parsable output to avoid truncated state names)
+    sacctCmd <- sprintf("sacct -j %s -X -n -P -o jobid,state", paste(jobSet, collapse = ","))
+    sacctOut <- suppressWarnings(system(sacctCmd, intern = TRUE, ignore.stderr = TRUE))
+
     if (length(sacctOut) > 0) {
-      # Check for completed jobs
-      allCompleted <- all(vapply(jobSet, function(id) {
-        any(grepl(paste0(id, ".*COMPLETED"), sacctOut, ignore.case = TRUE))
-      }, logical(1)))
-      if (allCompleted) {
+      states <- do.call(rbind, strsplit(sacctOut, "|", fixed = TRUE))
+      states <- setNames(sub(" .*", "", states[, 2]), states[, 1])   # e.g. "CANCELLED by 123" -> "CANCELLED"
+      states <- states[names(states) %in% jobSet]
+
+      # stop as soon as any job failed
+      failed <- states[states %in% failedStates]
+      if (length(failed) > 0) {
+        stop("Jobs failed: ", paste0(names(failed), ": ", failed, collapse = ", "),
+             "\nCheck the logs of these jobs in the logs directory of the output folder.")
+      }
+
+      if (all(jobSet %in% names(states)) && all(states[jobSet] == "COMPLETED")) {
         message("All jobs completed successfully")
         return(TRUE)
       }
-      # Check for failed jobs
-      failedJobs <- character(0)
-      failedStates <- c("FAILED", "CANCELLED", "TIMEOUT", "OUT_OF_MEMORY",
-                        "NODE_FAIL", "PREEMPTED", "DEADLINE")
-      for (id in jobSet) {
-        for (state in failedStates) {
-          if (any(grepl(paste0(id, ".*", state), sacctOut, ignore.case = TRUE))) {
-            failedJobs <- c(failedJobs, paste0(id, ": ", state))
-          }
-        }
-      }
-      if (length(failedJobs) > 0) {
-        stop("Jobs failed: ", paste(failedJobs, collapse = ", "))
-      }
-      # If we get here, jobs are in some other state
-      message("Jobs in progress, waiting...")
+
+      message(sprintf("Jobs completed: %d/%d, waiting...", sum(states == "COMPLETED"), length(jobSet)))
     } else {
-      # Try scontrol as an alternative
-      sctrlCmd <- sprintf("scontrol show job %s", paste(jobSet, collapse = " "))
-      sctrlOut <- system(sctrlCmd, intern = TRUE, ignore.stderr = TRUE)
-      if (length(sctrlOut) > 0 && !any(grepl("Invalid job id", sctrlOut))) {
-        if (any(grepl("JobState=COMPLETED", sctrlOut))) {
-          message("All jobs completed successfully")
-          return(TRUE)
-        }
-        message("Jobs found but not completed, waiting...")
-      } else {
-        message("No job information found. Will retry.")
-      }
+      message("No job information found. Will retry.")
     }
+
     Sys.sleep(checkInterval)
   }
-  if (difftime(Sys.time(), startTime, units = "secs") > maxWaitTime) {
-    stop("Maximum wait time exceeded")
-  }
+
+  stop("Maximum wait time exceeded")
 }
 
 
@@ -318,4 +296,74 @@ getMainJobId <- function() {
   slurm_job_id <- Sys.getenv("SLURM_JOB_ID")
   if (slurm_job_id == "") return(NULL)
   return(slurm_job_id)
+}
+
+
+
+#' Determine Number of Years Processed in Parallel
+#'
+#' If not specified by the user, the number of parallel processes is limited by the
+#' CPUs and memory allocated by SLURM. One year with BAIT requires about 26GB of memory,
+#' \code{memPerYear} includes a safety margin.
+#'
+#' @param nParallel \code{integer} user-defined number or \code{NULL} (automatic).
+#' @param nYears \code{integer} number of years to process.
+#' @param maxParallel \code{integer} upper limit in automatic mode.
+#' @param memPerYear \code{numeric} memory in GB reserved per parallel year in automatic mode.
+#'
+#' @returns \code{integer} number of parallel processes.
+
+nParallelYears <- function(nParallel = NULL, nYears, maxParallel = 4, memPerYear = 50) {
+  if (is.null(nParallel)) {
+    cpus  <- getSlurmCpus()
+    memGB <- getSlurmMemory()
+
+    nParallel <- min(cpus,
+                     if (is.na(memGB)) 1 else floor(memGB / memPerYear),
+                     maxParallel)
+  }
+
+  return(max(1, min(nParallel, nYears)))
+}
+
+
+
+#' Configure Terra Memory Limits
+#'
+#' terra derives its memory limit from the RAM of the node, not from the SLURM allocation.
+#' The memory allocated to the job is therefore split between the parallel processes.
+#'
+#' @param nParallel \code{integer} number of parallel processes.
+#'
+#' @importFrom terra terraOptions
+
+configureTerra <- function(nParallel = 1) {
+  memGB <- getSlurmMemory()
+
+  if (is.na(memGB)) {
+    terraOptions(memfrac = 0.8 / nParallel, tempdir = tempdir(), verbose = FALSE)
+  } else {
+    terraOptions(memmax = 0.6 * memGB / nParallel, tempdir = tempdir(), verbose = FALSE)
+  }
+
+  message("Terra configured for ", nParallel, " parallel process(es)")
+}
+
+
+
+#' Get Number of CPUs Allocated by SLURM
+#' @returns \code{integer} number of CPUs (1 if not in a Slurm job)
+getSlurmCpus <- function() {
+  cpus <- Sys.getenv("SLURM_CPUS_PER_TASK", Sys.getenv("SLURM_CPUS_ON_NODE", "1"))
+  return(as.integer(cpus))
+}
+
+
+
+#' Get Memory Allocated by SLURM
+#' @returns \code{numeric} memory in GB (\code{NA} if not in a Slurm job)
+getSlurmMemory <- function() {
+  mem <- Sys.getenv("SLURM_MEM_PER_NODE")
+  if (mem == "") return(NA)
+  return(as.numeric(mem) / 1024)
 }
