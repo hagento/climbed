@@ -55,7 +55,8 @@ computeConstantClimate <- function(fileMapping, ssp, popMapping, nHistYears, gri
   }
 
   # read country masks
-  countries <- importData(subtype = "countrymasks-fractional_30arcmin.nc")
+  countries <- importData(subtype = "countrymasks-fractional_30arcmin.nc") %>%
+    prepMask()
 
   # get relevant years
   relevantPeriods <- seq.int(endOfHistory - nHistYears + 1, endOfHistory) %>%
@@ -90,7 +91,8 @@ computeConstantClimate <- function(fileMapping, ssp, popMapping, nHistYears, gri
   # loop over SSP (population) scenarios
   hddcddNoCC <- do.call(rbind, lapply(ssp[ssp != "historical"], function(s) {
     # read in population data
-    pop <- importData(subtype = popMapping[[s]])
+    pop <- importData(subtype = popMapping[[s]]) %>%
+      cellValues(countries)
 
     # process variables (HDD, CDD)
     do.call(rbind, lapply(names(resultList), function(variable) {
@@ -104,7 +106,8 @@ computeConstantClimate <- function(fileMapping, ssp, popMapping, nHistYears, gri
 
         # Stack all rasters and calculate the mean
         dataMean <- do.call(c, allRasters) %>%
-          app(fun = mean, na.rm = TRUE)
+          app(fun = mean, na.rm = TRUE) %>%
+          cellValues(countries)
 
         # aggregate using population weights
         aggData <- aggCells(dataMean, pop, countries, noCC = TRUE) %>%

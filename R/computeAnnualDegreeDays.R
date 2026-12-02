@@ -2,8 +2,8 @@
 #'
 #' Initiates the calculation of degree days for a single scenario, model, and time period.
 #' The calculation is split into yearly periods to improve computational stability.
-#' Terra raster operations are automatically configured for multi-core processing to
-#' optimize performance.
+#' Years are processed in parallel (forked processes) if multiple CPUs are available,
+#' see \code{\link{nParallelYears}}.
 #'
 #' @param fileMapping A named list containing file paths and metadata. Expected elements include:
 #'   \describe{
@@ -30,6 +30,8 @@
 #'        when \code{noCC} is \code{TRUE}. Required when calculating no-climate-change scenarios.
 #'        Default is \code{NULL}.
 #' @param runTag \code{character} (Optional) A unique identifier tag for temporary files.
+#' @param nParallel \code{integer} (Optional) number of years processed in parallel.
+#'        If \code{NULL} (default), it is derived from the CPUs and memory allocated by SLURM.
 #'
 #' @returns \code{data.frame} containing annual degree days.
 #'
@@ -50,17 +52,13 @@ initCalculation <- function(fileMapping,
                             globalPars = TRUE,
                             noCC = FALSE,
                             gridDataDir = NULL,
-                            runTag = NULL) {
+                            runTag = NULL,
+                            nParallel = NULL) {
 
   # ensure parameters of type logical are correctly passed
   bait       <- as.logical(bait)
   globalPars <- as.logical(globalPars)
   noCC       <- as.logical(noCC)
-
-  # configure terra options for optimal performance
-  ncores <- max(1, parallel::detectCores(logical = FALSE) - 1)
-  terra::terraOptions(memfrac = 0.8, tempdir = tempdir(), verbose = FALSE, cores = ncores)
-  message("Terra configured with ", ncores, " cores")
 
   # extract filenames
   fileNames <- c("tas" = fileMapping[["tas"]],
@@ -83,20 +81,31 @@ initCalculation <- function(fileMapping,
   model <- fileMapping[["gcm"]] %>% unique()
 
 
+  # number of years processed in parallel
+  years     <- seq(yStart, yEnd)
+  nParallel <- nParallelYears(nParallel, nYears = length(years))
+
+  # configure terra memory limits for parallel processes
+  configureTerra(nParallel)
+
+
   # read country masks
-  countries <- importData(subtype = "countrymasks-fractional_30arcmin.nc")
+  countries <- importData(subtype = "countrymasks-fractional_30arcmin.nc") %>%
+    prepMask()
 
   # read in population data, fill years not covered (e.g. scenario years before 2022) with historical data
   pop <- importData(pop) %>%
-    fillPopulation(years = seq(yStart, yEnd))
+    fillPopulation(years = years) %>%
+    cellValues(countries)
 
 
   baitPars <- NULL
 
   if (isTRUE(bait)) {
     if (isFALSE(globalPars)) {
-      # gridded bait regression parameters
-      baitPars <- computeBAITpars()
+      # gridded bait regression parameters (loaded into memory to be shared by parallel processes)
+      baitPars <- computeBAITpars() %>%
+        terra::toMemory()
     } else {
       # load default global parameters
       paramsMap <- read.csv2(getSystemFile("extdata", "mappings", "cfacBAITpars.csv",
@@ -111,8 +120,8 @@ initCalculation <- function(fileMapping,
 
 
   # loop over single years and compute annual degree days
-  hddcdd <- do.call("rbind", lapply(seq_len(yEnd - yStart + 1), function(i) {
-    message("Initiating calculating degree days for the year: ", seq(yStart, yEnd)[[i]])
+  hddcdd <- parallel::mclapply(seq_along(years), function(i) {
+    message("Initiating calculating degree days for the year: ", years[[i]])
 
     # add year tag
     fileNames <- lapply(fileNames, function(x) sub("\\.nc$", paste0("_", i, ".nc"), x))
@@ -129,9 +138,15 @@ initCalculation <- function(fileMapping,
                     gridDataDir = gridDataDir,
                     rcp = rcp,
                     runTag = runTag)
-  }))
+  }, mc.cores = nParallel, mc.preschedule = FALSE)
 
-  hddcdd <- hddcdd %>%
+  # check for failed years (e.g. parallel process killed due to memory limits)
+  failed <- !vapply(hddcdd, is.data.frame, logical(1))
+  if (any(failed)) {
+    stop("Degree day calculation failed for year(s): ", paste(years[failed], collapse = ", "))
+  }
+
+  hddcdd <- do.call("rbind", hddcdd) %>%
     mutate("model" = model,
            "ssp" = ssp,
            "rcp" = rcp)
@@ -206,8 +221,8 @@ fillPopulation <- function(pop, years) {
 #'     \item{huss}{(Optional) Humidity data file path (included if \code{bait} is \code{TRUE}).}
 #'   }
 #' @param tlim \code{list} named list of temperature limit sequences for \code{HDD} and \code{CDD}.
-#' @param countries \code{terra::SpatRaster} object defining the regional aggregation boundaries.
-#' @param pop \code{terra::SpatRaster} object containing population data.
+#' @param countries \code{list} region mask as returned by \code{\link{prepMask}}.
+#' @param pop \code{matrix} (cell x year) of population data in the mask cells (see \code{\link{cellValues}}).
 #' @param factors \code{data.frame} containing degree day values for the combinations of \code{temp} and \code{tlim}.
 #' @param bait \code{logical}; if \code{TRUE}, BAIT is used as the ambient temperature instead of
 #' near-surface temperature.
@@ -229,6 +244,9 @@ fillPopulation <- function(pop, years) {
 #' The function integrates various climate and population datasets to produce a regionalized summary of
 #' HDD/CDD values. It supports optional adjustments based on additional climate variables and regression
 #' parameters when using BAIT for internal temperature calculations.
+#'
+#' Degree days are calculated for the cells covered by the region mask only. All other
+#' cells of the grid data written for the constant climate calculation are \code{NA}.
 #'
 #' @author Hagen Tockhorn
 #'
@@ -271,6 +289,12 @@ compStackHDDCDD <- function(fileNames, tlim, countries, pop, factors, bait,
   temp <- terra::round(temp, digits = 1)
   names(temp) <- dates
 
+  # extract year (data covers a single year)
+  year <- unique(substr(dates, 1, 4))
+
+  # temperature of mask cells (cell x day)
+  temp <- cellValues(temp, countries)
+
   # create an empty list to store all layers for the current year if noCC == TRUE
   yearlyRasterLayers <- list()
 
@@ -283,12 +307,12 @@ compStackHDDCDD <- function(fileNames, tlim, countries, pop, factors, bait,
     for (t in tlim[[typeDD]]) {
       # compute annual degree days
       annualDegreeDays <- compCellHDDCDD(temp, typeDD, t, factors)
+      colnames(annualDegreeDays) <- year
 
       if (isTRUE(noCC)) {
         # create and set appropriate layer name
         layerName <- paste0(typeDD, "_", t)
         yearlyRasterLayers[[layerName]] <- annualDegreeDays
-        names(yearlyRasterLayers[[layerName]]) <- layerName
       }
 
       # aggregate and prepare data frame
@@ -305,15 +329,12 @@ compStackHDDCDD <- function(fileNames, tlim, countries, pop, factors, bait,
 
   # Save the combined layers
   if (isTRUE(noCC) && length(yearlyRasterLayers) > 0 && rcp == "historical") {
-    currentYear <- hddcdd %>%
-      pull("period") %>%
-      unique()
-
     # combine all layers into a single SpatRaster
-    combinedYearRaster <- rast(yearlyRasterLayers)
+    combinedYearRaster <- cellsToRaster(do.call(cbind, yearlyRasterLayers), countries)
+    names(combinedYearRaster) <- names(yearlyRasterLayers)
 
     # Save the combined raster with a filename that includes the year and runTag
-    outputFileName <- paste0(tolower(fileNames[["gcm"]]), "_", currentYear, "_", runTag, ".tif")
+    outputFileName <- paste0(tolower(fileNames[["gcm"]]), "_", year, "_", runTag, ".tif")
     outputFilePath <- file.path(gridDataDir, outputFileName)
 
     # Skip if file already exists (likely from parallel job)
@@ -327,45 +348,41 @@ compStackHDDCDD <- function(fileNames, tlim, countries, pop, factors, bait,
 
 
 
+
 #' Assign HDD/CDD values for given ambient/limit temperature
 #'
-#' @param temp \code{terra::SpatRaster} containing temperature or BAIT values.
+#' Ambient temperatures are replaced by the corresponding pre-calculated degree day values
+#' and summed up to annual degree days. As temperatures are rounded to 0.1K, they can be
+#' matched directly with the temperature grid of \code{factors}. Temperatures outside this
+#' grid remain unchanged.
+#'
+#' @param temp \code{matrix} (cell x day) containing temperature or BAIT values in [K]
+#'   rounded to 0.1K.
 #' @param typeDD \code{character} string specifying the type of degree day to calculate: \code{"HDD"} or \code{"CDD"}.
 #' @param tlim \code{numeric} limit temperature used as a threshold for degree day calculations.
 #' @param factors \code{data.frame} containing degree day values for the combinations of \code{temp} and \code{tlim}.
 #'
-#' @returns \code{terra::SpatRaster} with calculated HDD or CDD values.
+#' @returns \code{matrix} (cell x 1) with annual HDD or CDD values [K.d/a]. Cells without any
+#'   valid temperature are \code{NA}.
 #'
 #' @author Hagen Tockhorn
-#'
-#' @importFrom terra classify tapp time
-#' @importFrom dplyr filter reframe .data
-#' @importFrom magrittr %>%
 
 compCellHDDCDD <- function(temp, typeDD, tlim, factors) {
-  # extract years
-  dates <- names(temp)
-
-  # add tolerance of 0.049K to avoid machine precision errors
-  factors <- factors[factors$typeDD == typeDD, ]
-
-  factors <- factors %>%
-    filter(.data[["tLim"]] == tlim) %>%
-    reframe(from    = .data[["T_amb_K"]] - 0.049,
-            to      = .data[["T_amb_K"]] + 0.049,
-            becomes = .data[["factor"]]) %>%
-    data.matrix()
+  factors <- factors[factors$typeDD == typeDD & factors$tLim == tlim, ]
 
   # swap ambient temperature values with corresponding DD values
-  hddcdd <- classify(temp, factors)
+  # (match temperatures as integers in [0.1K] to avoid machine precision errors)
+  hddcdd <- factors[["factor"]][match(round(temp * 10), round(factors[["T_amb_K"]] * 10))]
 
-  terra::time(hddcdd) <- as.Date(dates)
+  outsideGrid <- is.na(hddcdd)
+  hddcdd[outsideGrid] <- temp[outsideGrid]
+  dim(hddcdd) <- dim(temp)
 
   # aggregate to yearly HDD/CDD [K.d/a]
-  hddcdd <- tapp(hddcdd, "years", fun = sum, na.rm = TRUE)
+  annualHddcdd <- rowSums(hddcdd, na.rm = TRUE)
+  annualHddcdd[rowSums(!is.na(hddcdd)) == 0] <- NA
 
-  names(hddcdd) <- gsub("y_", "", names(hddcdd))
-  return(hddcdd)
+  return(as.matrix(annualHddcdd))
 }
 
 
@@ -375,27 +392,25 @@ compCellHDDCDD <- function(temp, typeDD, tlim, factors) {
 #' Regions with zero total population (e.g. uninhabited islands) are aggregated with
 #' the mask fractions as weights (area-weighted mean) to avoid undefined values.
 #'
-#' @param data \code{terra::SpatRaster} object containing HDD or CDD values.
-#' @param weight \code{terra::SpatRaster} object containing weights for aggregation (i.e. population).
-#' @param mask \code{terra::SpatRaster} object defining the regional aggregation boundaries.
+#' @param data \code{matrix} (cell x year) containing HDD or CDD values of the mask cells.
+#' @param weight \code{matrix} (cell x year) containing weights for aggregation (i.e. population).
+#' @param mask \code{list} region mask as returned by \code{\link{prepMask}}.
 #' @param noCC \code{logical} flag indicating whether the data represents a no-climate-change scenario.
 #'        When TRUE, the data is treated as a constant value applied to all time periods in weight.
 #'
 #' @returns \code{data.frame} containing regionally averaged HDD or CDD values.
 #'
 #' @author Hagen Tockhorn
-#'
-#' @importFrom terra subset global
 
 aggCells <- function(data, weight, mask, noCC = FALSE) {
   # Determine which years to process
   if (isTRUE(noCC)) {
     # For constant climate, use all years from weight
-    yearsToProcess <- names(weight)
+    yearsToProcess <- colnames(weight)
   } else {
     # For normal case, use matching years
-    yearsData <- names(data)
-    yearsWeight <- names(weight)
+    yearsData <- colnames(data)
+    yearsWeight <- colnames(weight)
 
     if (!all(yearsData %in% yearsWeight)) {
       stop("Time periods of raster file and aggregation weights do not match.")
@@ -407,15 +422,12 @@ aggCells <- function(data, weight, mask, noCC = FALSE) {
   # Process each year
   hddcddAgg <- do.call("rbind", lapply(yearsToProcess, function(y) {
     # Get data for this year (either subset or use constant data)
-    yearData <- if (noCC) data else subset(data, y)
-
-    # Mask data and weights to considered regions
-    regData <- yearData * subset(weight, y) * mask
-    regWeight <- subset(weight, y) * mask
+    yearData <- if (noCC) data[, 1] else data[, y]
+    yearWeight <- weight[, y]
 
     # Aggregate regional data
-    regDataAgg <- terra::global(regData, "sum", na.rm = TRUE)$sum
-    regWeightAgg <- terra::global(regWeight, "sum", na.rm = TRUE)$sum
+    regDataAgg <- regionSum(yearData * yearWeight, mask)
+    regWeightAgg <- regionSum(yearWeight, mask)
 
     # Calculate weighted sum
     weightedAgg <- regDataAgg / regWeightAgg
@@ -423,20 +435,121 @@ aggCells <- function(data, weight, mask, noCC = FALSE) {
     # Regions without population (e.g. uninhabited islands): use mask-weighted (area) mean instead
     noPop <- which(!(regWeightAgg > 0))
     if (length(noPop) > 0) {
-      areaWeight <- subset(mask, noPop) * !is.na(yearData)
-      weightedAgg[noPop] <- terra::global(yearData * areaWeight, "sum", na.rm = TRUE)$sum /
-        terra::global(areaWeight, "sum", na.rm = TRUE)$sum
+      areaAgg <- regionSum(yearData, mask) / regionSum(!is.na(yearData), mask)
+      weightedAgg[noPop] <- areaAgg[noPop]
     }
 
     # Create result data frame
-    aggData <- data.frame(
-      "region" = names(mask),
+    data.frame(
+      "region" = mask$regions,
       "period" = y,
       "value" = round(weightedAgg, 3)
     )
-
-    rownames(aggData) <- c()
-    return(aggData)
   }))
   return(hddcddAgg)
+}
+
+
+
+#' Prepare region mask for cell-wise aggregation
+#'
+#' The fractional region mask is stored as a list of its non-zero entries, i.e. pairs of
+#' cells and regions with the respective cell fraction. Only cells covered by any region
+#' are considered in the degree day calculation.
+#'
+#' @param mask \code{terra::SpatRaster} object defining the regional aggregation boundaries
+#'   (one layer per region).
+#'
+#' @returns \code{list} with
+#'   \describe{
+#'     \item{cells}{indices of raster cells covered by any region}
+#'     \item{entries}{\code{data.frame} of non-zero mask entries with columns \code{cell}
+#'       (row index in \code{cells}), \code{region} (region index) and \code{fraction}}
+#'     \item{regions}{region names}
+#'     \item{grid}{empty \code{SpatRaster} with the geometry of the mask}
+#'   }
+#'
+#' @author Hagen Tockhorn
+#'
+#' @importFrom terra values rast
+
+prepMask <- function(mask) {
+  fractions <- terra::values(mask, mat = TRUE)
+  fractions[is.na(fractions)] <- 0
+
+  cells <- which(rowSums(fractions != 0) > 0)
+  fractions <- fractions[cells, , drop = FALSE]
+
+  entries <- which(fractions != 0, arr.ind = TRUE)
+
+  return(list(cells   = cells,
+              entries = data.frame(cell     = entries[, "row"],
+                                   region   = entries[, "col"],
+                                   fraction = fractions[entries]),
+              regions = names(mask),
+              grid    = rast(mask, nlyrs = 1)))
+}
+
+
+
+#' Mask-weighted regional sum of cell values
+#'
+#' @param x \code{numeric} vector of values of the mask cells.
+#' @param mask \code{list} region mask as returned by \code{\link{prepMask}}.
+#'
+#' @returns \code{numeric} vector of regional sums (\code{NA} values are ignored).
+#'
+#' @author Hagen Tockhorn
+
+regionSum <- function(x, mask) {
+  e <- mask$entries
+  regSum <- rowsum(e$fraction * x[e$cell], e$region, na.rm = TRUE)
+
+  # regions without any cells sum up to zero
+  out <- rep(0, length(mask$regions))
+  out[as.integer(rownames(regSum))] <- regSum
+  return(out)
+}
+
+
+
+#' Extract values of mask cells from a raster
+#'
+#' @param r \code{terra::SpatRaster} object.
+#' @param mask \code{list} region mask as returned by \code{\link{prepMask}}.
+#'
+#' @returns \code{matrix} (cell x layer) with layer names as column names.
+#'
+#' @author Hagen Tockhorn
+#'
+#' @importFrom terra values
+
+cellValues <- function(r, mask) {
+  x <- terra::values(r, mat = TRUE)[mask$cells, , drop = FALSE]
+  colnames(x) <- names(r)
+  return(x)
+}
+
+
+
+#' Convert values of mask cells to a raster
+#'
+#' @param x \code{matrix} (cell x layer) of values of the mask cells.
+#' @param mask \code{list} region mask as returned by \code{\link{prepMask}}.
+#'
+#' @returns \code{terra::SpatRaster} with one layer per column of \code{x}. Cells outside
+#'   the mask are \code{NA}.
+#'
+#' @author Hagen Tockhorn
+#'
+#' @importFrom terra rast ncell values<-
+
+cellsToRaster <- function(x, mask) {
+  r <- rast(mask$grid, nlyrs = ncol(x))
+
+  vals <- matrix(NA_real_, nrow = ncell(r), ncol = ncol(x))
+  vals[mask$cells, ] <- x
+  values(r) <- vals
+
+  return(r)
 }
