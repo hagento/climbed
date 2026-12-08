@@ -24,7 +24,6 @@ Imports:
     quitte,
     terra,
     tidyr,
-    tools,
     yaml
 Encoding: UTF-8
 Date: 2026-11-25

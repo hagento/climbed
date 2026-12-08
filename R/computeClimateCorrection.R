@@ -179,101 +179,31 @@ computeClimateCorrection <- function() {
 }
 
 
-#' Fetch Reference CO2 Concentration Files from ISIMIP3b
-#'
-#' Downloads annual CO2 concentration files for all supported SSP and historical
-#' scenarios from the ISIMIP3b data servers into a local cache directory. Files
-#' that already exist in \code{dirPath} are skipped. Historical and SSP1-2.6,
-#' SSP3-7.0, SSP5-8.5 are sourced from \code{InputData}; SSP1-1.9, SSP2-4.5,
-#' and SSP4-6.0 from \code{SecondaryInputData}.
-#'
-#' @param dirPath Path to the local directory where files are cached.
-#'
-#' @returns A character vector of absolute paths to all \code{.txt} files in
-#'   \code{dirPath} after downloading.
-#'
-#' @references Büchner, M., Reyer, C.P.O. (2022): ISIMIP3b atmospheric
-#'   composition input data (v1.1). ISIMIP Repository.
-#'   \doi{10.48364/ISIMIP.482153.1}
-#'
-#' @importFrom utils download.file
-
-.fetchReferenceConcentrations <- function(dirPath) {
-  inputDataBase <- "https://files.isimip.org/ISIMIP3b/InputData/climate/atmosphere_composition/co2"
-  secondaryBase <- "https://files.isimip.org/ISIMIP3b/SecondaryInputData/climate/atmosphere_composition/co2"
-
-  scenarios <- list(
-    list(scenario = "historical", baseUrl = inputDataBase, start = "1850", end = "2014"),
-    list(scenario = "ssp126",     baseUrl = inputDataBase, start = "2015", end = "2100"),
-    list(scenario = "ssp370",     baseUrl = inputDataBase, start = "2015", end = "2100"),
-    list(scenario = "ssp585",     baseUrl = inputDataBase, start = "2015", end = "2100"),
-    list(scenario = "ssp119",     baseUrl = secondaryBase, start = "2015", end = "2100"),
-    list(scenario = "ssp245",     baseUrl = secondaryBase, start = "2015", end = "2100"),
-    list(scenario = "ssp460",     baseUrl = secondaryBase, start = "2015", end = "2100")
-  )
-
-  if (!dir.exists(dirPath) && !dir.create(dirPath, recursive = TRUE)) {
-    stop("Cannot create cache directory for reference CO2 concentrations: ", dirPath)
-  }
-
-  files <- character(0)
-  for (s in scenarios) {
-    filename <- paste0("co2_", s$scenario, "_annual_", s$start, "_", s$end, ".txt")
-    destPath <- file.path(dirPath, filename)
-    if (!file.exists(destPath)) {
-      url <- paste(s$baseUrl, s$scenario, filename, sep = "/")
-      message("Downloading ", filename, " from ISIMIP...")
-      # collect warnings without aborting: download.file may warn on successful downloads
-      msgs <- character(0)
-      status <- withCallingHandlers(
-        tryCatch(download.file(url, destPath, quiet = TRUE),
-                 error = function(e) {
-                   msgs <<- c(msgs, conditionMessage(e))
-                   1
-                 }),
-        warning = function(w) {
-          msgs <<- c(msgs, conditionMessage(w))
-          invokeRestart("muffleWarning")
-        }
-      )
-      if (status != 0 || !file.exists(destPath) || file.size(destPath) == 0) {
-        if (file.exists(destPath)) file.remove(destPath)
-        stop("Failed to download reference CO2 concentrations from ", url,
-             " to ", destPath, ":\n", paste(msgs, collapse = "\n"))
-      }
-      if (length(msgs) > 0) {
-        warning("Download of ", filename, " raised: ", paste(msgs, collapse = "; "))
-      }
-    }
-    files <- c(files, destPath)
-  }
-
-  files
-}
-
-
 #' Load Reference CO2 Concentration Scenarios
 #'
-#' Fetches any missing scenario files via \code{.fetchReferenceConcentrations},
-#' then reads all \code{.txt} files from the cache directory and combines them
-#' into a single data frame. The \code{"none"} scenario (no climate change) is
-#' appended as a constant equal to the mean 2025 concentration across all SSP scenarios.
+#' Reads the annual CO2 concentrations of the historical period and all SSP
+#' scenarios shipped with the package and combines them into a single data frame.
+#' The \code{"none"} scenario (no climate change) is appended as a constant equal
+#' to the mean 2025 concentration across all SSP scenarios.
 #'
 #' @param rcpMap A data frame mapping SSP scenario names to RCP codes.
 #'
 #' @returns A data frame with columns \code{period}, \code{value}, and \code{rcp}.
 #'
+#' @references Büchner, M., Reyer, C.P.O. (2022): ISIMIP3b atmospheric
+#'   composition input data (v1.1). ISIMIP Repository.
+#'   \doi{10.48364/ISIMIP.482153.1}. Licensed under CC BY-SA 4.0.
+#'
 #' @importFrom stringr str_split
 #' @importFrom utils read.table
-#' @importFrom dplyr %>% mutate .data
+#' @importFrom dplyr %>% mutate
 #' @importFrom stats setNames
 
 .loadReferenceConcentrations <- function(rcpMap) {
   scenMap <- setNames(rcpMap$rcp_code, rcpMap$ssp_scenario)
 
-  # use a user-writable cache: the installed package directory may be read-only (e.g. renv cache)
-  dirPath <- file.path(tools::R_user_dir("climbed", which = "cache"), "reference", "co2_ppm")
-  files   <- .fetchReferenceConcentrations(dirPath)
+  files <- list.files(system.file("extdata", "reference", "co2_ppm", package = "climbed"),
+                      pattern = "\\.txt$", full.names = TRUE)
 
   conc <- do.call("rbind", lapply(files, function(f) {
     read.table(f, col.names = c("period", "value")) %>%
